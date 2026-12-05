@@ -10,6 +10,14 @@ from custom_components.ac_infinity.const import AdvancedSettingsKey, AtType, Dev
 
 _LOGGER = logging.getLogger(__name__)
 
+# Fields of getdevModeSettingList that must not be echoed back to addDevMode on legacy controllers.
+LEGACY_CONTROL_EXCLUDED_KEYS = frozenset({
+    DeviceControlKey.MODE_SET_ID,
+    DeviceControlKey.DEV_SETTING,
+    "fieldSet",
+    "ipcSetting",
+})
+
 API_URL_LOGIN = "/api/user/appUserLogin"
 API_URL_GET_DEVICE_INFO_LIST_ALL = "/api/user/devInfoListAll"
 API_URL_GET_DEV_MODE_SETTING = "/api/dev/getdevModeSettingList"
@@ -103,6 +111,41 @@ class ACInfinityClient:
 
         return updated
 
+    @staticmethod
+    def build_legacy_device_controls_payload(existing_values: dict, new_values: dict) -> dict[str, str | int]:
+        """Build the form body for /api/dev/addDevMode on non-AI (UIS 69 Pro / Pro+) controllers.
+
+        The payload mirrors what the official app sends:
+          * every flat field the getdevModeSettingList call returned, with the new values laid on top
+            (fields the server did not return are not invented and sent as 0);
+          * nested values (devSetting, fieldSet, ipcSetting, ...) are left out rather than sent as
+            JSON strings, since a form body cannot carry them;
+          * fields that came back null are left out rather than sent as 0;
+          * booleans are sent as 1/0;
+          * modeSetid is left out, since the server owns that id and rejects writes that carry it.
+        """
+        merged = {**existing_values, **new_values}
+        payload: dict[str, str | int] = {}
+        for key, value in merged.items():
+            if key in LEGACY_CONTROL_EXCLUDED_KEYS:
+                continue
+            if value is None or isinstance(value, (dict, list)):
+                continue
+            if isinstance(value, bool):
+                payload[key] = int(value)
+            else:
+                payload[key] = value
+
+        # The app always sends modeType 2 when a port has an on speed; without it the write can be
+        # accepted but not applied by the device.
+        try:
+            if int(payload.get(DeviceControlKey.ON_SPEED, 0)) > 0:
+                payload[DeviceControlKey.MODE_TYPE] = 2
+        except (TypeError, ValueError):
+            pass
+
+        return payload
+
     async def update_device_controls(
         self, controller_id: str | int, device_port: int, key_values: dict[str, int]
     ):
@@ -121,14 +164,9 @@ class ACInfinityClient:
         )
         existing_values = body["data"]
 
-        device_control_keys: list[str] = [
-            getattr(DeviceControlKey, attr)
-            for attr in dir(DeviceControlKey)
-            if not attr.startswith('_')
-        ]
-
-        updated = self.__transfer_values(device_control_keys, key_values, existing_values)
-        _ = await self.__post(f"{API_URL_ADD_DEV_MODE}?{urlencode(updated)}", None, headers)
+        payload = self.build_legacy_device_controls_payload(existing_values, key_values)
+        headers["Content-Type"] = "application/x-www-form-urlencoded; charset=utf-8"
+        _ = await self.__post(API_URL_ADD_DEV_MODE, payload, headers)
 
     async def update_device_settings(
         self, controller_id: str | int, device_port: int, device_name: str, key_values: dict[str, int]
@@ -235,9 +273,25 @@ class ACInfinityClient:
                 if path == API_URL_LOGIN:
                     raise ACInfinityClientInvalidAuth
                 else:
+                    _LOGGER.warning(
+                        "AC Infinity API rejected %s (code %s, msg %r). Fields sent: %s",
+                        path.split("?")[0], body.get("code"), body.get("msg"),
+                        self.__describe_payload(post_data if post_data is not None else path),
+                    )
                     raise ACInfinityClientRequestFailed(body)
 
             return body
+
+    @staticmethod
+    def __describe_payload(payload) -> str:
+        """Summarise a request payload for logs. Never includes the auth token or the password."""
+        if isinstance(payload, str):
+            from urllib.parse import parse_qsl, urlsplit
+            payload = dict(parse_qsl(urlsplit(payload).query, keep_blank_values=True))
+        if not isinstance(payload, dict):
+            return "none"
+        safe = {k: v for k, v in payload.items() if k.lower() not in ("token", "apppasswordl", "appemail")}
+        return json.dumps(safe, sort_keys=True, default=str)
 
     async def __put(self, path, headers):
         """generically make a put request to the AC Infinity API"""

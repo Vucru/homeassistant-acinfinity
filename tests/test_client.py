@@ -245,10 +245,10 @@ class TestACInfinityClient:
                     DEVICE_ID, 4, {DeviceControlKey.ON_SPEED: 2}
                 )
 
-                for key in mocked.requests.keys():
+                for key, calls in mocked.requests.items():
                     method, url = key
                     if method == 'POST' and API_URL_ADD_DEV_MODE in str(url):
-                        found = dict(parse_qsl(url.raw_query_string, keep_blank_values=True))
+                        found = {k: str(v) for k, v in calls[0].kwargs["data"].items()}
                         break
 
             assert found
@@ -263,14 +263,35 @@ class TestACInfinityClient:
             await self.__make_generic_set_port_settings_call_and_get_sent_payload()
         )
 
-        device_control_keys: list[str] = [
-            getattr(DeviceControlKey, attr)
-            for attr in dir(DeviceControlKey)
-            if not attr.startswith('_')
-        ]
-
-        for key in device_control_keys:
+        for key, value in DEVICE_CONTROLS.items():
+            if key in ("modeSetid", "devSetting") or value is None or isinstance(value, (dict, list)):
+                continue
             assert key in payload, f"Key {key} is missing"
+
+    async def test_set_device_port_setting_leaves_out_server_owned_and_nested_fields(self):
+        """modeSetid and nested objects are never sent back to addDevMode, and nothing is invented"""
+        payload = (
+            await self.__make_generic_set_port_settings_call_and_get_sent_payload()
+        )
+
+        assert DeviceControlKey.MODE_SET_ID not in payload
+        assert DeviceControlKey.DEV_SETTING not in payload
+        assert set(payload) <= set(DEVICE_CONTROLS) | {DeviceControlKey.MODE_TYPE}
+
+    async def test_set_device_port_setting_sets_mode_type_when_speed_set(self):
+        """The app sends modeType 2 whenever the port has an on speed"""
+        payload = (
+            await self.__make_generic_set_port_settings_call_and_get_sent_payload()
+        )
+
+        assert payload[DeviceControlKey.MODE_TYPE] == '2'
+
+    async def test_build_legacy_payload_drops_nulls_and_converts_bools(self):
+        payload = ACInfinityClient.build_legacy_device_controls_payload(
+            {"devId": "1", "modeSetid": "9", "surplus": None, "activeHt": True, "devSetting": {"a": 1}, "onSpead": 0},
+            {"activeHt": False},
+        )
+        assert payload == {"devId": "1", "activeHt": 0, "onSpead": 0}
 
     async def test_set_device_port_setting_value_changed_in_payload(self):
         """When setting a value, the value is updated in the built payload before sending"""
